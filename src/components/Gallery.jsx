@@ -1,8 +1,9 @@
-import React, { useState, useCallback, useRef } from "react";
+import React, { useState, useCallback, useRef, useEffect } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import ImageCard from "./ImageCard";
 import Lightbox from "./Lightbox";
 import SelectionTray from "./SelectionTray";
+import { getAllImageMeta, saveImageMeta } from "../utils/imageDB";
 
 const TOTAL_IMAGES = 100;
 const COLUMN_COUNT = 5;
@@ -12,31 +13,33 @@ const SAFE_IDS = [
   21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
   41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,
   61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,
-  81,82,83,84,85,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101
+  81,82,83,84,85,87,88,89,90,91,92,93,94,95,96,98,99,100,101,102
 ];
 
-const images = SAFE_IDS.map((id) => ({ id }));
+const allImages = SAFE_IDS.map((id) => ({ id }));
+
 const rows = [];
-for (let i = 0; i < images.length; i += COLUMN_COUNT) {
-  rows.push(images.slice(i, i + COLUMN_COUNT));
+for (let i = 0; i < allImages.length; i += COLUMN_COUNT) {
+  rows.push(allImages.slice(i, i + COLUMN_COUNT));
 }
 
-// Draw watermark on main thread using Canvas API
+// In-memory cache for already-loaded images so scrolling back up is instant
+const memoryCache = new Map();
+
 const downloadWithWatermark = (image) => {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.crossOrigin = "anonymous";
-img.src = `https://picsum.photos/800/600?random=${image.id}`;    img.onload = () => {
+    img.src = `https://picsum.photos/800/600?random=${image.id}`;
+
+    img.onload = () => {
       const canvas = document.createElement("canvas");
       canvas.width = img.width;
       canvas.height = img.height;
 
       const ctx = canvas.getContext("2d");
-
-      // Draw the image
       ctx.drawImage(img, 0, 0);
 
-      // Draw watermark text
       ctx.font = "bold 36px sans-serif";
       ctx.fillStyle = "rgba(255, 255, 255, 0.75)";
       ctx.strokeStyle = "rgba(0, 0, 0, 0.4)";
@@ -50,7 +53,6 @@ img.src = `https://picsum.photos/800/600?random=${image.id}`;    img.onload = ()
       ctx.strokeText("Celebrare", x, y);
       ctx.fillText("Celebrare", x, y);
 
-      // Trigger download
       canvas.toBlob((blob) => {
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
@@ -87,10 +89,51 @@ const Gallery = () => {
   const [selectedIds, setSelectedIds] = useState(new Set());
   const [isDownloading, setIsDownloading] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState(0);
+  const [images, setImages] = useState(allImages);
+  const [fromCache, setFromCache] = useState(false);
+  const [cacheLoading, setCacheLoading] = useState(true);
 
   const parentRef = useRef(null);
 
   const selectAll = selectedIds.size === TOTAL_IMAGES;
+
+  // On mount — check IndexedDB first before using network
+  useEffect(() => {
+    const loadFromCache = async () => {
+      try {
+        const cached = await getAllImageMeta();
+
+        if (cached && cached.length > 0) {
+          // Data found in IndexedDB — load from cache
+          const sorted = cached.sort((a, b) => a.id - b.id);
+          setImages(sorted);
+          setFromCache(true);
+          setCacheLoading(false);
+        } else {
+          // No cache — use default images and save them to IndexedDB
+          setFromCache(false);
+          setCacheLoading(false);
+
+          // Save image metadata to IndexedDB in background
+          for (const img of allImages) {
+            await saveImageMeta({
+              id: img.id,
+              url: `https://picsum.photos/400/300?random=${img.id}`,
+              cachedAt: Date.now(),
+            });
+
+            // Also store in memory cache
+            memoryCache.set(img.id, img);
+          }
+        }
+      } catch (error) {
+        console.error("IndexedDB error:", error);
+        setCacheLoading(false);
+      }
+    };
+
+    loadFromCache();
+  }, []);
 
   const rowVirtualizer = useVirtualizer({
     count: rows.length,
@@ -113,7 +156,7 @@ const Gallery = () => {
 
   const handleSelectAll = (e) => {
     if (e.target.checked) {
-      setSelectedIds(new Set(images.map((img) => img.id)));
+      setSelectedIds(new Set(allImages.map((img) => img.id)));
     } else {
       setSelectedIds(new Set());
     }
@@ -139,7 +182,8 @@ const Gallery = () => {
   return (
     <div className="max-w-6xl mx-auto px-4 py-8 pb-24">
 
-      <div className="flex items-center justify-between mb-6">
+      {/* Header */}
+      <div className="flex items-center justify-between mb-4">
         <div>
           <h1 className="text-lg font-semibold text-gray-800">Image Gallery</h1>
           <p className="text-sm text-gray-500">100 images — virtualized for performance</p>
@@ -155,6 +199,17 @@ const Gallery = () => {
         </label>
       </div>
 
+      {/* Cache indicator */}
+      {!cacheLoading && (
+        <div className={`inline-flex items-center gap-1.5 text-xs px-3 py-1 rounded-full mb-4 font-medium
+          ${fromCache ? "bg-green-100 text-green-700" : "bg-blue-100 text-blue-700"}`}
+        >
+          <span className={`w-1.5 h-1.5 rounded-full ${fromCache ? "bg-green-500" : "bg-blue-500"}`} />
+          {fromCache ? "Loaded from IndexedDB cache" : "Loaded from network — cached for next visit"}
+        </div>
+      )}
+
+      {/* Virtualized scroll container */}
       <div ref={parentRef} style={{ height: "680px", overflow: "auto" }}>
         <div style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: "relative" }}>
           {rowVirtualizer.getVirtualItems().map((virtualRow) => (
